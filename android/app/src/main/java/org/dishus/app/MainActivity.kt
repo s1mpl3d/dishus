@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -37,7 +38,10 @@ import org.dishus.app.ui.DishusTheme
 import org.dishus.app.ui.HomeScreen
 import org.dishus.app.ui.LockScreen
 import org.dishus.app.ui.RemoteScreen
+import org.dishus.app.ui.SshLink
 import org.dishus.app.ui.SshScreen
+import org.dishus.app.ui.TermuxTerminal
+import org.dishus.app.ui.screenPc
 
 /** FragmentActivity (not ComponentActivity) because BiometricPrompt needs it. */
 class MainActivity : FragmentActivity() {
@@ -81,6 +85,11 @@ private fun Root(app: DishusApp, activity: FragmentActivity) {
     }
     var remotePc by rememberSaveable { mutableStateOf<String?>(null) }
     var autoConnectDone by remember { mutableStateOf(false) }
+    // The SSH session lives here, not in its screen: it has to survive going from the terminal to
+    // the split (PC screen + terminal) and to the PC screen. Locking ends it.
+    val link = remember { SshLink() }
+    DisposableEffect(Unit) { onDispose { link.close() } }
+    LaunchedEffect(locked) { if (locked) link.close() }
 
     if (locked) {
         remotePc = null
@@ -97,12 +106,38 @@ private fun Root(app: DishusApp, activity: FragmentActivity) {
         }
     }
     var ssh by rememberSaveable { mutableStateOf(false) }
+    // PC screen + SSH terminal together. Not saved: after the process dies there is no session to show.
+    var split by remember { mutableStateOf(false) }
     val pc = remotePc
-    if (ssh) {
-        SshScreen(app, onExit = { ssh = false })
-    } else if (pc == null) {
-        HomeScreen(app, onConnect = { id -> app.prefs.lastPcId = id; remotePc = id }, onSsh = { ssh = true })
-    } else {
-        RemoteScreen(app, pc, onExit = { remotePc = null })
+    // Back on the home screen with no SSH screen open, nothing may keep a shell running unseen.
+    LaunchedEffect(ssh, remotePc) { if (!ssh && remotePc == null) link.close() }
+    val splitPc = remember(link.term, link.pcId) { if (link.live) link.screenPc(app) else null }
+    val inSplit = split && link.live && pc != null
+    // The terminal under (or beside) the PC screen; typed explicitly so it is a composable lambda.
+    val splitTerminal: @Composable (Modifier) -> Unit = { m ->
+        link.term?.let { t ->
+            TermuxTerminal(
+                t, link.label, modifier = m, split = true,
+                onClose = { link.close(); split = false; ssh = false },
+                onFull = { split = false; ssh = true; remotePc = null },
+                onHide = { split = false; ssh = false },
+            )
+        }
+    }
+    when {
+        // One call site for the PC screen, so the stream stays up when the terminal comes and goes.
+        pc != null && (inSplit || !ssh) -> RemoteScreen(
+            app, pc,
+            // Back/Disconnect: with an SSH session open that is the terminal alone, else the home screen.
+            onExit = { split = false; ssh = link.live; remotePc = null },
+            terminal = if (inSplit) splitTerminal else null,
+            onShowTerminal = if (!inSplit && link.live) ({ split = true; ssh = true }) else null,
+        )
+        ssh -> SshScreen(
+            app, link,
+            onSplit = splitPc?.let { id -> ({ remotePc = id; split = true }) },
+            onExit = { ssh = false },
+        )
+        else -> HomeScreen(app, onConnect = { id -> app.prefs.lastPcId = id; remotePc = id }, onSsh = { ssh = true })
     }
 }
