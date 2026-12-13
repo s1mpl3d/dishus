@@ -12,15 +12,21 @@ pub mod doctor;
 #[cfg(all(feature = "capture", windows))]
 #[path = "doctor_win.rs"]
 pub mod doctor;
+pub mod files;
+pub mod files_out;
 pub mod gate;
 pub mod identity;
 pub mod ipc;
+pub mod layout;
+pub mod lognoise;
 pub mod net;
 pub mod notify;
+pub mod pacing;
 pub mod pairing;
 pub mod paths;
 pub mod session;
 pub mod state;
+pub mod updates;
 
 #[cfg(all(feature = "uinput", not(windows)))]
 pub mod input;

@@ -1,4 +1,5 @@
-//! The capture worker process on Windows (`dishus-daemon --capture-worker <session|setup|probe>`).
+//! The capture worker process on Windows
+//! (`dishus-daemon --capture-worker <session|audio|setup|probe|dupcheck>`).
 //!
 //! Same contract as the Linux worker: stdout carries framed [`WorkerEvent`]s, stdin carries
 //! framed [`WorkerCmd`]s, logs go to stderr (the daemon points it at its log file). The worker
@@ -36,16 +37,32 @@ impl Out {
     }
 }
 
-fn monitors(opts: &WorkerOptions) -> Result<Vec<MonitorInfo>> {
+fn monitors(opts: &WorkerOptions) -> Result<(Vec<MonitorInfo>, crate::layout::Geometry)> {
     if opts.test_source {
-        return Ok(vec![MonitorInfo {
+        let test = MonitorInfo {
             index: 0,
             name: "Test pattern".into(),
             width: 1920,
             height: 1080,
-        }]);
+        };
+        return Ok((vec![test], Default::default()));
     }
-    Ok(dxgi::outputs()?
+    let outs = dxgi::outputs()?;
+    // DXGI lists every monitor on the desktop, in virtual-desktop pixels.
+    let geometry = crate::layout::Geometry {
+        rects: outs
+            .iter()
+            .take(dishus_proto::MAX_MONITORS)
+            .map(|o| crate::layout::Rect {
+                x: o.x,
+                y: o.y,
+                w: o.width,
+                h: o.height,
+            })
+            .collect(),
+        connected: u32::try_from(outs.len()).ok(),
+    };
+    let list = outs
         .into_iter()
         .take(dishus_proto::MAX_MONITORS)
         .enumerate()
@@ -55,7 +72,8 @@ fn monitors(opts: &WorkerOptions) -> Result<Vec<MonitorInfo>> {
             width: o.width,
             height: o.height,
         })
-        .collect())
+        .collect();
+    Ok((list, geometry))
 }
 
 /// `encoders: qsv > software` for the primary monitor's GPU.
@@ -125,6 +143,17 @@ pub async fn run(mode: &str, opts: WorkerOptions) -> Result<()> {
             }
         },
         "session" => session(opts, out).await,
+        "audio" => {
+            let test = opts.test_source;
+            crate::capture::audio_worker::run(
+                Arc::new(move |ev: &WorkerEvent| out.send(ev)),
+                test,
+                move |kbps, on_packet, on_fail| {
+                    super::audio::start_audio(test, kbps, on_packet, on_fail)
+                },
+            )
+            .await
+        }
         other => anyhow::bail!("unknown worker mode {other}"),
     }
 }
@@ -143,8 +172,8 @@ pub fn check_capture() -> Result<usize> {
 }
 
 async fn session(opts: WorkerOptions, out: Out) -> Result<()> {
-    let mons = match monitors(&opts).and_then(|m| mf::available().map(|_| m)) {
-        Ok(m) if !m.is_empty() => m,
+    let (mons, geometry) = match monitors(&opts).and_then(|m| mf::available().map(|_| m)) {
+        Ok(m) if !m.0.is_empty() => m,
         Ok(_) => {
             out.send(&WorkerEvent::Failed("no monitor found".into()));
             return Ok(());
@@ -154,7 +183,10 @@ async fn session(opts: WorkerOptions, out: Out) -> Result<()> {
             return Ok(());
         }
     };
-    if !out.send(&WorkerEvent::Monitors(mons)) {
+    if !out.send(&WorkerEvent::Monitors {
+        list: mons,
+        geometry,
+    }) {
         return Ok(());
     }
     let mut stdin = tokio::io::stdin();

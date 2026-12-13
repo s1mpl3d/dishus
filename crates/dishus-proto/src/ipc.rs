@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::frame::Validate;
 
 pub const MAX_IPC_FRAME: usize = 256 * 1024;
+/// Longest path `dishus send` passes to the daemon (bytes).
+pub const MAX_SEND_PATH: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
@@ -27,6 +29,12 @@ pub enum IpcRequest {
     Unlock,
     /// Run the screen-capture permission dialog now (user is at the PC).
     SetupCapture,
+    /// Send this file (absolute path) to the connected phone (beta). The daemon answers with
+    /// [`IpcResponse::Progress`] frames, then one `Ok` (the name the phone saved it as) or
+    /// `Error`. Closing the connection cancels the transfer.
+    SendFile {
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,15 +68,25 @@ pub struct IpcStatus {
     pub devices: usize,
     pub capture_backend: String,
     pub input_backend: String,
+    /// "off", or where files from the phone go and how many came since the daemon started.
+    pub files: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcResponse {
     Status(IpcStatus),
     Devices(Vec<IpcDevice>),
-    Pairing { uri: String, ttl_secs: u64 },
+    Pairing {
+        uri: String,
+        ttl_secs: u64,
+    },
     Ok(String),
     Error(String),
+    /// A file going to the phone: bytes sent so far (0 while the phone's user decides).
+    Progress {
+        sent: u64,
+        size: u64,
+    },
 }
 
 impl Validate for IpcRequest {
@@ -78,6 +96,9 @@ impl Validate for IpcRequest {
                 if selector.is_empty() || selector.len() > 128 =>
             {
                 Err("bad selector")
+            }
+            IpcRequest::SendFile { path } if path.is_empty() || path.len() > MAX_SEND_PATH => {
+                Err("bad path")
             }
             _ => Ok(()),
         }

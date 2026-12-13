@@ -6,7 +6,7 @@ use std::{
     os::fd::{IntoRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -138,6 +138,8 @@ pub struct Params {
 }
 
 pub struct Frame {
+    /// When the frame was captured, on CLOCK_MONOTONIC (µs). Until 0.32 this was when the
+    /// encoded frame left the pipeline (see [`capture_us`]); the wire format is unchanged.
     pub pts_us: u64,
     pub keyframe: bool,
     pub data: Vec<u8>,
@@ -149,7 +151,7 @@ fn source_desc(src: &Source, p: &Params) -> Result<String> {
             // pipewiresrc takes ownership of the fd it is given, so hand it a dup.
             let dup = fd.try_clone().context("dup pipewire fd")?;
             // Force system-memory buffers: NVENC/VA/x264 all accept them and it avoids
-            // driver-specific DMA-BUF import paths (a TODO for zero-copy, see docs/PLAN.md).
+            // driver-specific DMA-BUF import paths (zero-copy would need those).
             format!(
                 "pipewiresrc fd={} path={node} do-timestamp=true keepalive-time=500 always-copy=false ! video/x-raw",
                 dup.into_raw_fd()
@@ -159,7 +161,11 @@ fn source_desc(src: &Source, p: &Params) -> Result<String> {
             "ximagesrc use-damage=false show-pointer={} do-timestamp=true ! video/x-raw,framerate=60/1",
             p.show_cursor
         ),
-        Source::Test => "videotestsrc is-live=true pattern=ball ! video/x-raw,width=1920,height=1080,framerate=60/1".into(),
+        // DISHUS_TEST_SOURCE_DESC (tests only, with DISHUS_TEST_SOURCE=1): another gst-launch
+        // source, e.g. a busy 1440p desktop for the quality lab.
+        Source::Test => std::env::var("DISHUS_TEST_SOURCE_DESC").unwrap_or_else(|_| {
+            "videotestsrc is-live=true pattern=ball ! video/x-raw,width=1920,height=1080,framerate=60/1".into()
+        }),
     })
 }
 
@@ -185,6 +191,15 @@ fn scale_caps(p: &Params) -> String {
     }
 }
 
+/// Whether NVENC can scale on the GPU. GStreamer's nvcodec plugin registers `cudascale` only
+/// when NVIDIA's NVRTC library (part of the CUDA toolkit, not of the driver) loads; without it
+/// the scaling runs on the CPU in front of NVENC.
+pub fn nvenc_gpu_scaling() -> bool {
+    ["cudaupload", "cudascale"]
+        .iter()
+        .all(|f| gst::ElementFactory::find(f).is_some())
+}
+
 fn encoder_desc(enc: Encoder, p: &Params) -> String {
     let kbps = p.bitrate_kbps;
     let scale = scale_caps(p);
@@ -193,6 +208,11 @@ fn encoder_desc(enc: Encoder, p: &Params) -> String {
         // GPU; that avoids loading NVRTC (cudaconvertscale), which costs ~100 MB of RSS.
         Encoder::Nvenc if scale.is_empty() => format!(
             "videoconvert ! nvh264enc name=enc preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate={kbps} \
+             gop-size=-1 bframes=0 zerolatency=true rc-lookahead=0 repeat-sequence-header=true"
+        ),
+        Encoder::Nvenc if !nvenc_gpu_scaling() => format!(
+            "videoscale n-threads=0 ! video/x-raw{scale} ! videoconvert n-threads=0 ! \
+             nvh264enc name=enc preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate={kbps} \
              gop-size=-1 bframes=0 zerolatency=true rc-lookahead=0 repeat-sequence-header=true"
         ),
         Encoder::Nvenc => format!(
@@ -296,8 +316,11 @@ fn start_one(
     };
     let sink = get("sink")?;
     let throttle = Arc::new(Throttle::new(p.fps));
+    // PTS of the first frame into the encoder (see `capture_us`); u64::MAX until then.
+    let first_in = Arc::new(AtomicU64::new(u64::MAX));
     {
         let t = throttle.clone();
+        let first = first_in.clone();
         get("rate")?
             .static_pad("src")
             .context("rate has no src pad")?
@@ -305,7 +328,16 @@ fn start_one(
                 let pts = info.buffer().and_then(|b| b.pts());
                 match pts {
                     Some(pts) if !t.admit(pts.useconds()) => gst::PadProbeReturn::Drop,
-                    _ => gst::PadProbeReturn::Ok,
+                    Some(pts) => {
+                        let _ = first.compare_exchange(
+                            u64::MAX,
+                            pts.nseconds(),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        gst::PadProbeReturn::Ok
+                    }
+                    None => gst::PadProbeReturn::Ok,
                 }
             });
     }
@@ -337,7 +369,7 @@ fn start_one(
                 // Blocking write to the daemon: back-pressure ends at the leaky queue above,
                 // which drops raw frames, so the encoded reference chain stays intact.
                 on_frame(Frame {
-                    pts_us: monotonic_us(s.upcast_ref(), buf.pts()),
+                    pts_us: capture_us(s.upcast_ref(), buf.pts(), first_in.load(Ordering::Acquire)),
                     keyframe: !buf.flags().contains(gst::BufferFlags::DELTA_UNIT),
                     data: map.as_slice().to_vec(),
                 });
@@ -423,6 +455,27 @@ fn monotonic_us(elem: &gst::Element, pts: Option<gst::ClockTime>) -> u64 {
             now.saturating_sub(age.useconds())
         }
         _ => now,
+    }
+}
+
+/// GStreamer's video encoder base class shifts timestamps so the first frame lands at
+/// 1000 hours (keeping DTS positive with reordering): `out = in + (1000 h - first_in)`.
+const ENCODER_MIN_PTS_NS: u64 = 1000 * 3600 * 1_000_000_000;
+
+/// A video buffer's capture time on CLOCK_MONOTONIC (µs). [`monotonic_us`] on the encoder's
+/// output PTS lands in the future (the 1000-hour shift), clamps the age to 0 and returns "now",
+/// i.e. when the frame left the pipeline; this undoes the shift with the first input PTS.
+fn capture_us(elem: &gst::Element, pts: Option<gst::ClockTime>, first_in_ns: u64) -> u64 {
+    let pts =
+        pts.map(|p| gst::ClockTime::from_nseconds(undo_encoder_shift(p.nseconds(), first_in_ns)));
+    monotonic_us(elem, pts)
+}
+
+fn undo_encoder_shift(out_ns: u64, first_in_ns: u64) -> u64 {
+    if out_ns >= ENCODER_MIN_PTS_NS && first_in_ns < ENCODER_MIN_PTS_NS {
+        out_ns - ENCODER_MIN_PTS_NS + first_in_ns
+    } else {
+        out_ns
     }
 }
 
@@ -628,6 +681,17 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_shift_is_undone() {
+        let h = ENCODER_MIN_PTS_NS;
+        // First input at 40 ms running time, this frame 500 ms later.
+        assert_eq!(undo_encoder_shift(h + 500_000_000, 40_000_000), 540_000_000);
+        // No shift (encoder without min-pts): unchanged.
+        assert_eq!(undo_encoder_shift(540_000_000, 40_000_000), 540_000_000);
+        // First input unknown: unchanged.
+        assert_eq!(undo_encoder_shift(h + 5, u64::MAX), h + 5);
+    }
 
     fn p(max_height: u16, src_size: Option<(u32, u32)>) -> Params {
         Params {

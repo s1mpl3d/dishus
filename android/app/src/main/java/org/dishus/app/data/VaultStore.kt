@@ -42,15 +42,6 @@ class VaultStore(context: Context) {
         return c.doFinal(raw, IV_LEN, raw.size - IV_LEN)
     }
 
-    /** Delete everything: vault, biometric blob, saved SSH logins and both keys. */
-    fun wipe() {
-        vaultFile.delete()
-        bioFile.delete()
-        dir.listFiles { f -> f.name.startsWith(SSH_PREFIX) }?.forEach { it.delete() }
-        runCatching { ks.deleteEntry(WRAP_ALIAS) }
-        runCatching { ks.deleteEntry(BIO_ALIAS) }
-    }
-
     // ---- biometric ----
 
     fun biometricEnabled(): Boolean = bioFile.exists() && ks.containsAlias(BIO_ALIAS)

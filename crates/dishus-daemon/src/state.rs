@@ -34,6 +34,8 @@ pub struct ActiveSession {
     pub since: u64,
     pub path: String,
     cancel: watch::Sender<Option<ByeReason>>,
+    /// Files for the phone (`dishus send`); None until set, and for phones too old for files.
+    files_out: Option<crate::files_out::Outbox>,
 }
 
 /// Snapshot for `dishus status`.
@@ -59,6 +61,8 @@ pub struct AppState {
     pub capture: Arc<dyn CaptureProvider>,
     /// Persist devices.toml on changes (off in some tests).
     pub persist: bool,
+    /// Files received from phones since the daemon started (for `dishus status`).
+    pub files_received: AtomicU64,
 }
 
 impl AppState {
@@ -89,6 +93,7 @@ impl AppState {
             input: Mutex::new(input),
             capture,
             persist: true,
+            files_received: AtomicU64::new(0),
         }
     }
 
@@ -299,6 +304,7 @@ impl AppState {
                 since: now_unix(),
                 path,
                 cancel: tx,
+                files_out: None,
             });
         if let Some(old) = old {
             tracing::info!("session from {} replaced", old.name);
@@ -323,6 +329,20 @@ impl AppState {
         if let Some(a) = s.as_mut().filter(|a| a.id == id) {
             a.path = path;
         }
+    }
+
+    pub fn set_session_files_out(&self, id: u64, outbox: crate::files_out::Outbox) {
+        let mut s = self.session.lock().expect("session lock");
+        if let Some(a) = s.as_mut().filter(|a| a.id == id) {
+            a.files_out = Some(outbox);
+        }
+    }
+
+    /// The connected phone's name and its file outbox, if it takes files.
+    pub fn files_outbox(&self) -> Option<(String, crate::files_out::Outbox)> {
+        let s = self.session.lock().expect("session lock");
+        let a = s.as_ref()?;
+        Some((a.name.clone(), a.files_out.clone()?))
     }
 
     pub fn end_all_sessions(&self, reason: ByeReason) -> usize {

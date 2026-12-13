@@ -27,6 +27,58 @@ pub struct Config {
     /// The local SSH server the phone's SSH mode is tunnelled to (on 127.0.0.1).
     pub ssh_port: u16,
     pub video: VideoConfig,
+    pub files: FilesConfig,
+    pub updates: UpdatesConfig,
+}
+
+/// Update check (see `updates.rs`): one request a day to GitHub's release list, a notification
+/// once per new version, never a download. Restart the daemon after a change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Check for new releases (daily, and in `dishus doctor`). `false`: no request at all.
+    pub check: bool,
+    /// Also tell about pre-releases (betas).
+    pub beta: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        // On by default, once per version, `check = false` turns it off.
+        Self {
+            check: true,
+            beta: false,
+        }
+    }
+}
+
+/// Files sent from the phone. On by default; `enabled = false` turns it off. Restart the daemon
+/// after a change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilesConfig {
+    /// Accept files from paired phones into Downloads/DiShus. Never opened by DiShus.
+    pub enabled: bool,
+    /// Largest file accepted, MB (1..=1048576).
+    pub max_file_mb: u64,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            // On by default: only paired phones can send, files only go into
+            // Downloads/DiShus, are never opened and never replace anything. `enabled = false`
+            // turns it off.
+            enabled: true,
+            max_file_mb: 2048,
+        }
+    }
+}
+
+impl FilesConfig {
+    pub fn max_bytes(&self) -> u64 {
+        self.max_file_mb << 20
+    }
 }
 
 /// Accepted `video.encoder` values.
@@ -69,6 +121,8 @@ impl Default for Config {
             udp_port: 0,
             ssh_port: dishus_proto::SSH_PORT,
             video: VideoConfig::default(),
+            files: FilesConfig::default(),
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -126,6 +180,9 @@ impl Config {
         if !(300..=200_000).contains(&self.video.max_bitrate_kbps) {
             bail!("video.max_bitrate_kbps must be within 300..=200000");
         }
+        if !(1..=1_048_576).contains(&self.files.max_file_mb) {
+            bail!("files.max_file_mb must be within 1..=1048576");
+        }
         Ok(())
     }
 
@@ -175,6 +232,33 @@ mod tests {
     #[test]
     fn defaults_valid() {
         Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn file_send_is_on_unless_turned_off() {
+        assert!(Config::default().files.enabled, "on by default");
+        assert_eq!(Config::default().files.max_bytes(), 2048 << 20);
+        let c: Config = toml::from_str("[files]\nenabled = false\n").unwrap();
+        assert!(!c.files.enabled);
+        let c: Config = toml::from_str("[files]\nmax_file_mb = 10\n").unwrap();
+        assert!(
+            c.files.enabled,
+            "a [files] section without `enabled` keeps the default"
+        );
+        assert_eq!(c.files.max_bytes(), 10 << 20);
+        let c: Config = toml::from_str("[files]\nmax_file_mb = 0\n").unwrap();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn update_check_is_on_unless_turned_off() {
+        let d = Config::default().updates;
+        assert!(d.check && !d.beta);
+        let c: Config = toml::from_str("[updates]\ncheck = false\n").unwrap();
+        assert!(!c.updates.check && !c.updates.beta);
+        let c: Config = toml::from_str("[updates]\nbeta = true\n").unwrap();
+        assert!(c.updates.check && c.updates.beta);
+        assert!(toml::from_str::<Config>("[updates]\nnotify = true\n").is_err());
     }
 
     #[test]
