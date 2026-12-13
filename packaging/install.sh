@@ -75,11 +75,8 @@ if [ -w /dev/uinput ]; then
   ok "keyboard/mouse access (/dev/uinput) OK"
 else
   warn "no access to /dev/uinput yet: the phone could watch but not type or click."
-  echo "  Run these once (they let the user at this PC's screen create virtual input devices):"
-  echo "    sudo install -Dm644 '$here/70-dishus-uinput.rules' /etc/udev/rules.d/70-dishus-uinput.rules"
-  echo "    echo uinput | sudo tee /etc/modules-load.d/uinput.conf"
-  echo "    sudo udevadm control --reload && sudo modprobe uinput && sudo udevadm trigger"
-  echo "  then: systemctl --user restart dishus"
+  echo "  Fix, once:  $bin/dishus setup-input"
+  echo "  (it shows the steps and asks before using sudo; --print only shows them)"
 fi
 
 # 4b. Hyprland: answer xdph's picker for phone requests (opt-in, we never edit your config)
@@ -91,7 +88,7 @@ if [ -x "$bin/dishus-share-picker" ] && command -v hyprctl >/dev/null 2>&1; then
     echo "        allow_token_by_default = true"
     echo "        custom_picker_binary = $bin/dishus-share-picker"
     echo "    }"
-    echo "  then: systemctl --user restart xdg-desktop-portal-hyprland   (README: 'Hyprland: no screen-share popup on the PC')"
+    echo "  then: systemctl --user restart xdg-desktop-portal-hyprland   (https://github.com/SunqdXX/dishus/blob/main/docs/TROUBLESHOOTING.md#hyprland-a-screen-share-popup-on-the-pc)"
   fi
 fi
 

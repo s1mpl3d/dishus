@@ -7,6 +7,7 @@
 //! cargo run -p dishus-core --example desktop_client -- keys 125,2   # tap Super+1
 //! cargo run -p dishus-core --example desktop_client -- mouse move:200:0,right   # move, right-click
 //! cargo run -p dishus-core --example desktop_client -- audio --seconds 10   # count PC audio packets
+//! cargo run -p dishus-core --example desktop_client -- send-file ./photo.jpg [--as NAME] [--cancel-after BYTES]
 //! ```
 //!
 //! State (identity + paired PC) is kept in `$DISHUS_CLIENT_DIR` (default
@@ -113,7 +114,7 @@ async fn main() -> Result<()> {
             v.pcs.push(pc);
             save(&v)?;
         }
-        "view" | "keys" | "mouse" | "renew" | "audio" => {
+        "view" | "keys" | "mouse" | "renew" | "audio" | "send-file" => {
             let pc = v
                 .pcs
                 .last()
@@ -199,6 +200,13 @@ async fn main() -> Result<()> {
                 s.close().await;
                 return Ok(());
             }
+            if cmd == "send-file" {
+                let path = args.get(1).context("usage: send-file <path>")?;
+                let r = send_file(&s, path, &args).await;
+                s.close().await;
+                client.close().await;
+                return r;
+            }
             if cmd == "audio" {
                 let secs = arg_val(&args, "--seconds")
                     .and_then(|s| s.parse().ok())
@@ -216,6 +224,12 @@ async fn main() -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(seconds);
             let (mut frames, mut bytes, mut keyframes) = (0u64, 0u64, 0u64);
             let mut last_report = Instant::now();
+            // Whole-run numbers for the quality lab: freezes (no frame for >= 500 ms), the
+            // longest gap, and capture-to-arrival latency (PC and client on one machine share
+            // CLOCK_MONOTONIC; meaningless across machines).
+            let mut all = RunStats::default();
+            let mut last_frame: Option<Instant> = None;
+            let mut gap_max_2s = Duration::ZERO;
             let mut first_frame: Option<Duration> = None;
             loop {
                 tokio::select! {
@@ -233,6 +247,14 @@ async fn main() -> Result<()> {
                         frames += 1;
                         bytes += p.data.len() as u64;
                         keyframes += u64::from(p.header.is_keyframe());
+                        let now = Instant::now();
+                        if let Some(l) = last_frame {
+                            let gap = now - l;
+                            gap_max_2s = gap_max_2s.max(gap);
+                            all.gap(gap);
+                        }
+                        last_frame = Some(now);
+                        all.frame(p.data.len(), p.header.is_keyframe(), p.header.pts_us);
                         if out.write_all(&p.data).is_err() { break; }
                     }
                     _ = tokio::time::sleep_until(deadline.into()) => break,
@@ -240,26 +262,84 @@ async fn main() -> Result<()> {
                 if last_report.elapsed() >= Duration::from_secs(2) {
                     let secs = last_report.elapsed().as_secs_f64();
                     eprintln!(
-                        "{:.1} fps  {:.0} kbit/s  keyframes {}  rtt {} ms  path {}",
+                        "{:.1} fps  {:.0} kbit/s  keyframes {}  longest gap {} ms  rtt {} ms  path {}",
                         frames as f64 / secs,
                         bytes as f64 * 8.0 / 1000.0 / secs,
                         keyframes,
+                        gap_max_2s.as_millis(),
                         s.rtt_ms(),
                         s.path()
                     );
+                    gap_max_2s = Duration::ZERO;
                     frames = 0;
                     bytes = 0;
                     keyframes = 0;
                     last_report = Instant::now();
                 }
             }
+            all.print(t0.elapsed() - first_frame.unwrap_or_default());
             s.close().await;
         }
         _ => bail!(
-            "usage: desktop_client pair <uri> | view [--seconds N] [--fps N] [--max-height N] [--monitor N] | keys 125,2 | mouse move:200:0,right | renew [--days N]"
+            "usage: desktop_client pair <uri> | view [--seconds N] [--fps N] [--max-height N] [--monitor N] | keys 125,2 | mouse move:200:0,right | renew [--days N] | audio [--seconds N] | send-file <path> [--as NAME] [--cancel-after BYTES]"
         ),
     }
     client.close().await;
+    Ok(())
+}
+
+/// Send one file like the app does, with progress on stderr. `--cancel-after N` cancels once
+/// N bytes are out (to test that the PC cleans up).
+async fn send_file(s: &dishus_core::Session, path: &str, args: &[String]) -> Result<()> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
+    let size = f.metadata()?.len();
+    let name = match arg_val(args, "--as") {
+        Some(n) => n.to_owned(),
+        None => std::path::Path::new(path)
+            .file_name()
+            .context("no file name")?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let cancel_after: Option<u64> = arg_val(args, "--cancel-after").and_then(|v| v.parse().ok());
+    // FilesInfo comes right after Welcome
+    let t = Instant::now();
+    while s.files().is_none() && t.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!("PC files: {:?}", s.files());
+    let t0 = Instant::now();
+    let mut up = s.send_file(&name, size).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last = Instant::now();
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        up.write(&buf[..n]).await?;
+        if cancel_after.is_some_and(|c| up.sent() >= c) {
+            up.cancel();
+            eprintln!("cancelled after {} bytes", up.sent());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return Ok(());
+        }
+        if last.elapsed() >= Duration::from_secs(1) {
+            last = Instant::now();
+            eprintln!(
+                "{:.0} %  {:.1} MB/s",
+                up.sent() as f64 * 100.0 / size.max(1) as f64,
+                up.sent() as f64 / 1e6 / t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    let saved = up.finish().await?;
+    let secs = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "saved as {saved:?}: {size} bytes in {secs:.1} s ({:.1} MB/s)",
+        size as f64 / 1e6 / secs
+    );
     Ok(())
 }
 
@@ -320,4 +400,73 @@ async fn audio_stats(s: &dishus_core::Session, secs: u64) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(200)).await;
     s.close().await;
     Ok(())
+}
+
+/// Whole-run receiver numbers for `view`, for comparing stream quality runs.
+#[derive(Default)]
+struct RunStats {
+    frames: u64,
+    keyframes: u64,
+    bytes: u64,
+    freezes: u32,
+    frozen: Duration,
+    longest_gap: Duration,
+    latency_ms: Vec<u32>,
+}
+
+impl RunStats {
+    fn frame(&mut self, len: usize, key: bool, pts_us: u64) {
+        self.frames += 1;
+        self.keyframes += u64::from(key);
+        self.bytes += len as u64;
+        if let Some(us) = monotonic_us().and_then(|n| n.checked_sub(pts_us)) {
+            self.latency_ms
+                .push(u32::try_from(us / 1000).unwrap_or(u32::MAX));
+        }
+    }
+
+    fn gap(&mut self, g: Duration) {
+        self.longest_gap = self.longest_gap.max(g);
+        if g >= Duration::from_millis(500) {
+            self.freezes += 1;
+            self.frozen += g;
+        }
+    }
+
+    fn print(&mut self, span: Duration) {
+        let secs = span.as_secs_f64().max(0.001);
+        self.latency_ms.sort_unstable();
+        let pct = |p: usize| {
+            self.latency_ms
+                .get(self.latency_ms.len().saturating_sub(1) * p / 100)
+                .copied()
+                .unwrap_or(0)
+        };
+        eprintln!(
+            "SUMMARY secs={:.0} frames={} fps={:.1} keyframes={} kbps={:.0} freezes={} frozen_ms={} \
+             longest_gap_ms={} latency_ms_p50={} p95={} max={}",
+            secs,
+            self.frames,
+            self.frames as f64 / secs,
+            self.keyframes,
+            self.bytes as f64 * 8.0 / 1000.0 / secs,
+            self.freezes,
+            self.frozen.as_millis(),
+            self.longest_gap.as_millis(),
+            pct(50),
+            pct(95),
+            self.latency_ms.last().copied().unwrap_or(0)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_us() -> Option<u64> {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    Some(u64::try_from(t.tv_sec).ok()? * 1_000_000 + u64::try_from(t.tv_nsec).ok()? / 1000)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_us() -> Option<u64> {
+    None
 }

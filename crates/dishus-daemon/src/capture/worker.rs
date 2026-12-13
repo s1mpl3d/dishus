@@ -57,6 +57,14 @@ impl Capture {
             }],
         }
     }
+    fn geometry(&self) -> crate::layout::Geometry {
+        match self {
+            Capture::Portal(p) => p.geometry(),
+            // X11 captures the whole screen as one picture; Test is one fake monitor.
+            Capture::X11 | Capture::Test => Default::default(),
+        }
+    }
+
     fn source(&self, idx: u8) -> Result<(Source, Option<(u32, u32)>)> {
         match self {
             Capture::Portal(p) => p.source(idx),
@@ -127,10 +135,16 @@ pub async fn run(mode: &str, opts: WorkerOptions) -> Result<()> {
         }
         "setup" => {
             let ev = match portal::open(&opts, true).await {
-                Ok(s) if s.token_stored => WorkerEvent::Info(format!(
-                    "screen-capture permission stored for {} monitor(s)",
-                    s.monitors().len()
-                )),
+                Ok(s) if s.token_stored => {
+                    let n = s.monitors().len();
+                    WorkerEvent::Info(match s.geometry().missing(n) {
+                        Some((shared, all)) => format!(
+                            "screen-capture permission stored for {shared} of {all} monitors; \
+                             run `dishus setup-capture` again and pick a monitor not shared yet"
+                        ),
+                        None => format!("screen-capture permission stored for {n} monitor(s)"),
+                    })
+                }
                 Ok(_) => WorkerEvent::Failed(
                     "capture was allowed, but NOT remembered: the picker returned no restore \
                      token, so the phone could not start capture without someone at the PC. Run \
@@ -155,102 +169,29 @@ pub async fn run(mode: &str, opts: WorkerOptions) -> Result<()> {
     }
 }
 
-/// Audio worker: Opus packets out until stdin closes. No portal: PipeWire lets the user's own
-/// processes record the output's monitor. Commands: `Bitrate` (kbit/s); anything else ignored.
-///
-/// pipewiresrc marks its stream `node.dont-reconnect`, so when WirePlumber re-links streams
-/// (seen on a real PC: "target not found", twice in two minutes) the capture just dies. It is
-/// restarted here (a gap of a few hundred ms); only repeated failures end the worker.
+/// Audio worker: the shared loop ([`super::audio_worker`]) over the PipeWire + GStreamer
+/// capture. No portal: PipeWire lets the user's own processes record the output's monitor.
+impl super::audio_worker::RunningAudio for pipeline::AudioRunning {
+    fn set_bitrate(&self, kbps: u32) {
+        pipeline::AudioRunning::set_bitrate(self, kbps);
+    }
+}
+
 async fn audio(opts: WorkerOptions, out: Out) -> Result<()> {
-    const MAX_FAILS: usize = 5;
-    const FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
-    let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut kbps = crate::audio::HIGH_KBPS;
-    let start = |kbps: u32| {
-        let o = out.clone();
-        let f = fail_tx.clone();
-        pipeline::start_audio(
-            opts.test_source,
-            kbps,
-            Arc::new(move |p: pipeline::AudioPacket| {
-                o.send(&WorkerEvent::Audio {
-                    pts_us: p.pts_us,
-                    data: p.data,
-                });
-            }),
-            Arc::new(move |why: String| {
-                let _ = f.send(why);
-            }),
-        )
-    };
-    let mut running = match start(kbps) {
-        Ok(r) => Some(r),
-        Err(e) => {
-            out.send(&WorkerEvent::Failed(format!("{e:#}")));
-            return Ok(());
-        }
-    };
-    if !out.send(&WorkerEvent::AudioStarted) {
-        return Ok(());
-    }
-    // Test hook (test tone only): report a capture failure every N ms, to exercise the restart.
-    if opts.test_source
-        && let Some(ms) = std::env::var("DISHUS_TEST_AUDIO_FAIL_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-    {
-        let f = fail_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                if f.send("test failure".into()).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    let mut fails: std::collections::VecDeque<std::time::Instant> = Default::default();
-    let mut stdin = tokio::io::stdin();
-    loop {
-        tokio::select! {
-            cmd = read_frame::<_, WorkerCmd>(&mut stdin, MAX_CMD_FRAME) => match cmd {
-                Ok(WorkerCmd::Bitrate(k)) => {
-                    kbps = k;
-                    if let Some(r) = &running {
-                        r.set_bitrate(k);
-                    }
-                }
-                Ok(WorkerCmd::Stop) | Err(FrameError::Closed) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::error!("audio worker: bad command: {e}");
-                    break;
-                }
-            },
-            Some(why) = fail_rx.recv() => {
-                running = None;
-                let now = std::time::Instant::now();
-                fails.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
-                fails.push_back(now);
-                if fails.len() >= MAX_FAILS {
-                    out.send(&WorkerEvent::Failed(format!("{why} ({MAX_FAILS} times in 30 s)")));
-                    break;
-                }
-                tracing::warn!("audio capture stopped ({why}); restarting");
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                while fail_rx.try_recv().is_ok() {} // stale reports from the old pipeline
-                match start(kbps) {
-                    Ok(r) => running = Some(r),
-                    Err(e) => {
-                        out.send(&WorkerEvent::Failed(format!("{e:#}")));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    drop(running);
-    Ok(())
+    let test = opts.test_source;
+    super::audio_worker::run(
+        Arc::new(move |ev: &WorkerEvent| out.send(ev)),
+        test,
+        move |kbps, on_packet, on_fail| {
+            pipeline::start_audio(
+                test,
+                kbps,
+                Arc::new(move |p: pipeline::AudioPacket| on_packet(p.pts_us, p.data)),
+                on_fail,
+            )
+        },
+    )
+    .await
 }
 
 async fn session(opts: WorkerOptions, out: Out, encoders: Vec<pipeline::Encoder>) -> Result<()> {
@@ -261,7 +202,11 @@ async fn session(opts: WorkerOptions, out: Out, encoders: Vec<pipeline::Encoder>
             return Ok(());
         }
     };
-    if !out.send(&WorkerEvent::Monitors(capture.monitors())) {
+    let ev = WorkerEvent::Monitors {
+        list: capture.monitors(),
+        geometry: capture.geometry(),
+    };
+    if !out.send(&ev) {
         return Ok(());
     }
     let mut stdin = tokio::io::stdin();

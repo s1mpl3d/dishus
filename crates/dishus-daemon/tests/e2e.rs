@@ -16,16 +16,17 @@ use dishus_daemon::{
         AudioControl, AudioPacket, AudioStream, BoxFut, BoxFuture, CaptureProvider, CaptureSession,
         EncodedStream, InputSink, StreamConfig, StreamControl, TrackedInput, VideoFrame,
     },
-    config::Config,
+    config::{Config, FilesConfig},
     devices::DeviceStore,
+    layout::{Geometry, Rect},
     net::{NetOptions, spawn_router},
     notify::Notifier,
     paths::Paths,
     state::AppState,
 };
 use dishus_proto::{
-    ALPN_SESSION, ALPN_SESSION_V2, ByeReason, ClientMsg, MonitorInfo, MouseButton, PROTO_VERSION,
-    PairingInfo, ServerMsg, StreamParams, read_frame, write_frame,
+    ALPN_SESSION, ALPN_SESSION_V2, ALPN_SESSION_V3, ByeReason, ClientMsg, MonitorInfo, MouseButton,
+    PROTO_VERSION, PairingInfo, ServerMsg, StreamParams, read_frame, write_frame,
 };
 use iroh::{SecretKey, protocol::Router};
 use tokio::{sync::mpsc, time::timeout};
@@ -60,6 +61,10 @@ impl InputSink for RecInput {
         self.0.lock().unwrap().push(format!("move {dx} {dy}"));
         Ok(())
     }
+    fn motion_abs(&mut self, x: u16, y: u16) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(format!("moveto {x} {y}"));
+        Ok(())
+    }
     fn scroll(&mut self, dx: i32, dy: i32) -> std::io::Result<()> {
         self.0.lock().unwrap().push(format!("scroll {dx} {dy}"));
         Ok(())
@@ -81,15 +86,23 @@ impl StreamControl for FakeCtl {
 /// forced (models the lost-keyframe-request freeze).
 struct FakeCaptureSession {
     stall_after: Option<u64>,
+    /// Empty: one monitor, positions unknown (like X11).
+    geometry: Geometry,
 }
 impl CaptureSession for FakeCaptureSession {
     fn monitors(&self) -> Vec<MonitorInfo> {
-        vec![MonitorInfo {
-            index: 0,
-            name: "FAKE-1".into(),
-            width: 640,
-            height: 360,
-        }]
+        let n = self.geometry.rects.len().max(1);
+        (0..n)
+            .map(|i| MonitorInfo {
+                index: i as u8,
+                name: format!("FAKE-{}", i + 1),
+                width: 640,
+                height: 360,
+            })
+            .collect()
+    }
+    fn geometry(&self) -> Geometry {
+        self.geometry.clone()
     }
     fn start_stream(&mut self, _cfg: StreamConfig) -> BoxFut<'_, anyhow::Result<EncodedStream>> {
         let stall = self.stall_after;
@@ -150,19 +163,23 @@ fn fake_stream(stall_after: Option<u64>) -> anyhow::Result<EncodedStream> {
 /// Opening capture takes this long (a slow portal / first worker start); optional stall.
 /// Audio: counts how often it was opened; `slow_first_audio` makes the first audio capture
 /// deliver 30 packets a second (still 20 ms each, timestamps without gaps), like the slow
-/// PipeWire capture seen on the owner's PC.
+/// PipeWire capture seen on a real PC.
 struct FakeCapture {
     open_delay: Duration,
     stall_after: Option<u64>,
     slow_first_audio: bool,
     audio_opens: Arc<AtomicU32>,
+    geometry: Geometry,
 }
 impl CaptureProvider for FakeCapture {
     fn open(&self) -> BoxFuture<anyhow::Result<Box<dyn CaptureSession>>> {
-        let (d, stall_after) = (self.open_delay, self.stall_after);
+        let (d, stall_after, geometry) = (self.open_delay, self.stall_after, self.geometry.clone());
         Box::pin(async move {
             tokio::time::sleep(d).await;
-            Ok(Box::new(FakeCaptureSession { stall_after }) as Box<dyn CaptureSession>)
+            Ok(Box::new(FakeCaptureSession {
+                stall_after,
+                geometry,
+            }) as Box<dyn CaptureSession>)
         })
     }
     fn setup_interactive(&self) -> BoxFuture<anyhow::Result<String>> {
@@ -230,22 +247,82 @@ impl Pc {
     }
 
     async fn start_full(capture_open: Duration, stall_after: Option<u64>) -> Self {
-        Self::start_inner(capture_open, stall_after, false, dishus_proto::SSH_PORT).await
+        Self::start_inner(
+            capture_open,
+            stall_after,
+            false,
+            FilesConfig::default(),
+            dishus_proto::SSH_PORT,
+        )
+        .await
     }
 
     async fn start_slow_audio() -> Self {
-        Self::start_inner(Duration::ZERO, None, true, dishus_proto::SSH_PORT).await
+        Self::start_inner(
+            Duration::ZERO,
+            None,
+            true,
+            FilesConfig::default(),
+            dishus_proto::SSH_PORT,
+        )
+        .await
+    }
+
+    /// File send turned off in the PC's config (it's on by default).
+    async fn start_files_off() -> Self {
+        let files = FilesConfig {
+            enabled: false,
+            ..FilesConfig::default()
+        };
+        Self::start_inner(Duration::ZERO, None, false, files, dishus_proto::SSH_PORT).await
+    }
+
+    /// File send turned on, files up to `max_file_mb`.
+    async fn start_files(max_file_mb: u64) -> Self {
+        let files = FilesConfig {
+            enabled: true,
+            max_file_mb,
+        };
+        Self::start_inner(Duration::ZERO, None, false, files, dishus_proto::SSH_PORT).await
     }
 
     async fn start_ssh(ssh_port: u16) -> Self {
-        Self::start_inner(Duration::ZERO, None, false, ssh_port).await
+        Self::start_inner(
+            Duration::ZERO,
+            None,
+            false,
+            FilesConfig::default(),
+            ssh_port,
+        )
+        .await
     }
 
     async fn start_inner(
         capture_open: Duration,
         stall_after: Option<u64>,
         slow_first_audio: bool,
+        files: FilesConfig,
         ssh_port: u16,
+    ) -> Self {
+        Self::start_geometry(
+            capture_open,
+            stall_after,
+            slow_first_audio,
+            files,
+            ssh_port,
+            Geometry::default(),
+        )
+        .await
+    }
+
+    /// A PC whose capture reports these monitors.
+    async fn start_geometry(
+        capture_open: Duration,
+        stall_after: Option<u64>,
+        slow_first_audio: bool,
+        files: FilesConfig,
+        ssh_port: u16,
+        geometry: Geometry,
     ) -> Self {
         let audio_opens = Arc::new(AtomicU32::new(0));
         let dir = tempfile::tempdir().unwrap();
@@ -254,6 +331,7 @@ impl Pc {
         let cfg = Config {
             pc_name: "test-pc".into(),
             ssh_port,
+            files,
             ..Default::default()
         };
         let input = RecInput::default();
@@ -267,6 +345,7 @@ impl Pc {
                 stall_after,
                 slow_first_audio,
                 audio_opens: audio_opens.clone(),
+                geometry,
             }),
             Notifier::disabled(),
         ));
@@ -1110,4 +1189,797 @@ async fn ssh_tunnel_without_ssh_server_closes() {
     let (_pc, ph, paired) = ssh_pc(dead).await;
     let (port, _t) = ph.ssh_tunnel(&paired).await.unwrap();
     assert!(roundtrip(port, b"SSH-2.0-test\r\n").await.is_err());
+}
+
+// ---------- file send (session/3) ----------
+
+use dishus_proto::files::{
+    CANCELLED, FileAnswer, FileOffer, FileRefusal, FileResult, MAX_FILE_FRAME,
+};
+
+/// Everything under `dir`, as sorted relative paths.
+fn tree(dir: &std::path::Path) -> Vec<String> {
+    fn walk(base: &std::path::Path, d: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd {
+            let p = e.unwrap().path();
+            // `/` on every OS, so the checks below serve Windows too.
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            out.push(rel.replace('\\', "/"));
+            if p.is_dir() {
+                walk(base, &p, out);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, dir, &mut v);
+    v.sort();
+    v
+}
+
+impl Pc {
+    fn files_dir(&self) -> std::path::PathBuf {
+        self.state.paths.files_dir.clone()
+    }
+    fn received(&self) -> Vec<String> {
+        tree(&self.files_dir())
+    }
+}
+
+/// session/3 straight over QUIC, without the phone core, so the PC's own checks are what's
+/// tested. Returns the connection and FilesInfo.
+async fn raw_v3(
+    pc: &Pc,
+) -> (
+    iroh::endpoint::Connection,
+    ServerMsg,
+    iroh::Endpoint,
+    tokio::task::JoinHandle<()>,
+) {
+    let (conn, mut send, mut recv, ep) = raw_session(pc, ALPN_SESSION_V3).await;
+    assert_eq!(conn.alpn(), ALPN_SESSION_V3);
+    let info: ServerMsg = timeout(Duration::from_secs(5), read_frame(&mut recv, 65536))
+        .await
+        .unwrap()
+        .unwrap();
+    // keep the session alive while files go back and forth
+    let pinger = tokio::spawn(async move {
+        let _recv = recv;
+        for t in 0u64.. {
+            if write_frame(&mut send, &ClientMsg::Ping { t }, 4096)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    (conn, info, ep, pinger)
+}
+
+/// Offer a file; if accepted send `data` (which may differ from `size`) and finish.
+async fn raw_send(
+    conn: &iroh::endpoint::Connection,
+    name: &str,
+    size: u64,
+    data: &[u8],
+) -> (FileAnswer, Option<FileResult>) {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let offer = FileOffer {
+        name: name.into(),
+        size,
+    };
+    write_frame(&mut send, &offer, MAX_FILE_FRAME)
+        .await
+        .unwrap();
+    let answer: FileAnswer = timeout(
+        Duration::from_secs(5),
+        read_frame(&mut recv, MAX_FILE_FRAME),
+    )
+    .await
+    .expect("no answer")
+    .unwrap();
+    if answer != FileAnswer::Accept {
+        return (answer, None);
+    }
+    // the PC may stop reading early (too much data); that's fine here
+    let _ = send.write_all(data).await;
+    let _ = send.finish();
+    let result = timeout(
+        Duration::from_secs(5),
+        read_frame::<_, FileResult>(&mut recv, MAX_FILE_FRAME),
+    )
+    .await
+    .expect("no result")
+    .ok();
+    (answer, result)
+}
+
+fn saved(r: Option<FileResult>) -> String {
+    match r {
+        Some(FileResult::Saved { name }) => name,
+        other => panic!("not saved: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_refused_while_turned_off() {
+    let pc = Pc::start_files_off().await;
+    let (conn, info, _ep, _p) = raw_v3(&pc).await;
+    assert!(
+        matches!(info, ServerMsg::FilesInfo { enabled: false, .. }),
+        "{info:?}"
+    );
+    let (answer, _) = raw_send(&conn, "a.txt", 3, b"abc").await;
+    assert_eq!(answer, FileAnswer::Refuse(FileRefusal::Disabled));
+    assert!(
+        !pc.files_dir().exists(),
+        "nothing is even created while off"
+    );
+}
+
+/// A hostile phone offers names that try to leave the save folder, over the real protocol.
+/// Each file is saved, and only ever as a plain name directly inside Downloads/DiShus.
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_file_names_never_leave_the_save_folder() {
+    let pc = Pc::start_files(1).await;
+    let (conn, _info, _ep, _p) = raw_v3(&pc).await;
+    let dir = pc.files_dir();
+    let around = dir.parent().unwrap().to_path_buf();
+    let before = tree(&around);
+    let names = [
+        "../../escape.txt",
+        "/etc/passwd",
+        "C:\\Windows\\System32\\evil.dll",
+        "\\\\server\\share\\x.txt",
+        "..",
+        ".bashrc",
+        "NUL",
+        "a\u{2215}..\u{2215}b.txt",
+        "photo\u{202E}gpj.exe",
+        &"long/".repeat(200),
+    ];
+    for raw in names {
+        let (answer, result) = raw_send(&conn, raw, 3, b"abc").await;
+        assert_eq!(answer, FileAnswer::Accept, "{raw:?}");
+        let Some(FileResult::Saved { name }) = result else {
+            panic!("{raw:?} not saved: {result:?}")
+        };
+        assert!(
+            !name.contains(['/', '\\']) && !name.starts_with('.'),
+            "{name:?}"
+        );
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"abc", "{raw:?}");
+    }
+    let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let new: Vec<_> = tree(&around)
+        .into_iter()
+        .filter(|p| !before.contains(p))
+        .collect();
+    for p in &new {
+        assert!(
+            p == &leaf
+                || p.strip_prefix(&format!("{leaf}/"))
+                    .is_some_and(|f| !f.contains('/')),
+            "{p:?} is outside {leaf}/ or in a subfolder"
+        );
+    }
+    assert_eq!(pc.received().len(), names.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn received_files_keep_their_bytes_and_never_overwrite() {
+    let pc = Pc::start_files(1).await;
+    let (conn, info, _ep, _p) = raw_v3(&pc).await;
+    assert_eq!(
+        info,
+        ServerMsg::FilesInfo {
+            enabled: true,
+            max_bytes: 1 << 20
+        }
+    );
+    let big: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    assert_eq!(
+        saved(raw_send(&conn, "a.bin", big.len() as u64, &big).await.1),
+        "a.bin"
+    );
+    assert_eq!(
+        saved(raw_send(&conn, "a.bin", 3, b"two").await.1),
+        "a (1).bin"
+    );
+    std::fs::write(pc.files_dir().join("b.txt"), b"the user's own").unwrap();
+    assert_eq!(
+        saved(raw_send(&conn, "b.txt", 4, b"mine").await.1),
+        "b (1).txt"
+    );
+    assert_eq!(std::fs::read(pc.files_dir().join("a.bin")).unwrap(), big);
+    assert_eq!(
+        std::fs::read(pc.files_dir().join("a (1).bin")).unwrap(),
+        b"two"
+    );
+    assert_eq!(
+        std::fs::read(pc.files_dir().join("b.txt")).unwrap(),
+        b"the user's own"
+    );
+    assert_eq!(
+        std::fs::read(pc.files_dir().join("b (1).txt")).unwrap(),
+        b"mine"
+    );
+    assert_eq!(pc.received(), ["a (1).bin", "a.bin", "b (1).txt", "b.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_names_are_cleaned_and_stay_in_the_folder() {
+    let pc = Pc::start_files(1).await;
+    let root = pc._dir.path().to_path_buf();
+    let (conn, _, _ep, _p) = raw_v3(&pc).await;
+    let before = tree(&root);
+    let long = format!("{}.txt", "ş".repeat(150)); // 300 bytes + ".txt"
+    let cases = [
+        ("../../x", "x"),
+        ("..\\..\\y", "y"),
+        ("/etc/cron.d/evil", "evil"),
+        ("CON.txt", "_CON.txt"),
+        ("nul", "_nul"),
+        ("a:b", "ab"),
+        (".bashrc", "bashrc"),
+        ("evil\u{202E}gpj.exe", "evilgpj.exe"),
+        ("..", "file"),
+    ];
+    for (offered, want) in cases {
+        let got = saved(raw_send(&conn, offered, 1, b"z").await.1);
+        assert_eq!(got, want, "{offered:?}");
+    }
+    let got = saved(raw_send(&conn, &long, 1, b"z").await.1);
+    assert!(
+        got.len() <= 200 && got.ends_with(".txt") && got.starts_with('ş'),
+        "{got}"
+    );
+    // nothing appeared anywhere but the DiShus folder
+    let outside: Vec<String> = tree(&root)
+        .into_iter()
+        .filter(|p| !before.contains(p) && !p.starts_with("downloads"))
+        .collect();
+    assert!(outside.is_empty(), "{outside:?}");
+    assert_eq!(pc.received().len(), cases.len() + 1, "{:?}", pc.received());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_halfway_leaves_nothing_and_the_session_goes_on() {
+    let pc = Pc::start_files(1).await;
+    let (conn, _, _ep, _p) = raw_v3(&pc).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let offer = FileOffer {
+        name: "half.bin".into(),
+        size: 1 << 20,
+    };
+    write_frame(&mut send, &offer, MAX_FILE_FRAME)
+        .await
+        .unwrap();
+    let answer: FileAnswer = read_frame(&mut recv, MAX_FILE_FRAME).await.unwrap();
+    assert_eq!(answer, FileAnswer::Accept);
+    send.write_all(&[1u8; 300_000]).await.unwrap();
+    wait_for(|| pc.received().iter().any(|n| n.ends_with(".part"))).await;
+    send.reset(CANCELLED.into()).unwrap();
+    wait_for(|| pc.received().is_empty()).await;
+    // the session is fine: the next file goes through
+    assert_eq!(
+        saved(raw_send(&conn, "next.txt", 2, b"ok").await.1),
+        "next.txt"
+    );
+    assert_eq!(pc.received(), ["next.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_sizes_and_limits_save_nothing() {
+    let pc = Pc::start_files(1).await;
+    let (conn, _, _ep, _p) = raw_v3(&pc).await;
+    let (a, _) = raw_send(&conn, "big.bin", (1 << 20) + 1, b"").await;
+    assert_eq!(
+        a,
+        FileAnswer::Refuse(FileRefusal::TooBig { max_bytes: 1 << 20 })
+    );
+    // fewer bytes than announced, then the end
+    let (a, r) = raw_send(&conn, "short.bin", 10, b"12345").await;
+    assert_eq!((a, r), (FileAnswer::Accept, Some(FileResult::Failed)));
+    // more bytes than announced
+    let (a, r) = raw_send(&conn, "long.bin", 5, b"1234567890").await;
+    assert_eq!(a, FileAnswer::Accept);
+    assert_ne!(
+        r,
+        Some(FileResult::Saved {
+            name: "long.bin".into()
+        })
+    );
+    wait_for(|| pc.received().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_file_at_a_time() {
+    let pc = Pc::start_files(1).await;
+    let (conn, _, _ep, _p) = raw_v3(&pc).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let offer = FileOffer {
+        name: "first.bin".into(),
+        size: 100,
+    };
+    write_frame(&mut send, &offer, MAX_FILE_FRAME)
+        .await
+        .unwrap();
+    let a: FileAnswer = read_frame(&mut recv, MAX_FILE_FRAME).await.unwrap();
+    assert_eq!(a, FileAnswer::Accept);
+    let (second, _) = raw_send(&conn, "second.bin", 1, b"x").await;
+    assert_eq!(second, FileAnswer::Refuse(FileRefusal::Busy));
+    send.write_all(&[0; 100]).await.unwrap();
+    send.finish().unwrap();
+    let r: FileResult = read_frame(&mut recv, MAX_FILE_FRAME).await.unwrap();
+    assert_eq!(
+        r,
+        FileResult::Saved {
+            name: "first.bin".into()
+        }
+    );
+    // free again
+    assert_eq!(
+        saved(raw_send(&conn, "third.bin", 1, b"x").await.1),
+        "third.bin"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_the_phone_mid_transfer_deletes_the_partial_file() {
+    let pc = Pc::start_files(1).await;
+    let (conn, _, _ep, _p) = raw_v3(&pc).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let offer = FileOffer {
+        name: "half.bin".into(),
+        size: 1 << 20,
+    };
+    write_frame(&mut send, &offer, MAX_FILE_FRAME)
+        .await
+        .unwrap();
+    let _: FileAnswer = read_frame(&mut recv, MAX_FILE_FRAME).await.unwrap();
+    send.write_all(&[1u8; 200_000]).await.unwrap();
+    wait_for(|| pc.received().iter().any(|n| n.ends_with(".part"))).await;
+    pc.state.revoke("raw").unwrap();
+    timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("session cut");
+    wait_for(|| pc.received().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn older_sessions_get_no_file_messages() {
+    let pc = Pc::start_files(1).await;
+    // session/2: no FilesInfo before the answer to our ping, and no file streams
+    let (conn, mut send, mut recv, _ep) = raw_session(&pc, ALPN_SESSION_V2).await;
+    write_frame(&mut send, &ClientMsg::Ping { t: 7 }, 4096)
+        .await
+        .unwrap();
+    loop {
+        let m: ServerMsg = timeout(Duration::from_secs(5), read_frame(&mut recv, 65536))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !matches!(m, ServerMsg::FilesInfo { .. }),
+            "FilesInfo on session/2"
+        );
+        if m == (ServerMsg::Pong { t: 7 }) {
+            break;
+        }
+    }
+    let (mut fs, mut fr) = conn.open_bi().await.unwrap();
+    let offer = FileOffer {
+        name: "a".into(),
+        size: 1,
+    };
+    write_frame(&mut fs, &offer, MAX_FILE_FRAME).await.unwrap();
+    assert!(
+        timeout(
+            Duration::from_millis(500),
+            read_frame::<_, FileAnswer>(&mut fr, MAX_FILE_FRAME)
+        )
+        .await
+        .is_err(),
+        "a session/2 PC must not answer file offers"
+    );
+    assert!(pc.received().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_still_works_on_session3() {
+    let pc = Pc::start().await;
+    let (conn, mut send, mut recv, _ep) = raw_session(&pc, ALPN_SESSION_V3).await;
+    write_frame(&mut send, &ClientMsg::SetAudio { on: true }, 4096)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let m: ServerMsg = read_frame(&mut recv, 65536).await.unwrap();
+            if matches!(m, ServerMsg::AudioStarted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("AudioStarted on session/3");
+    timeout(Duration::from_secs(2), conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+// ---------- file send through the phone core (what the app uses) ----------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_core_sends_files_and_cancels() {
+    let pc = Pc::start_files(8).await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &paired).await.unwrap();
+    assert!(s.audio_supported(), "session/3 keeps sound");
+    wait_for(|| s.files().is_some()).await;
+    assert_eq!(s.files(), Some((true, 8 << 20)));
+
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+    let mut up = s
+        .send_file("../photo.jpg", data.len() as u64)
+        .await
+        .unwrap();
+    for c in data.chunks(64 * 1024) {
+        up.write(c).await.unwrap();
+    }
+    assert_eq!(up.sent(), data.len() as u64);
+    assert_eq!(up.finish().await.unwrap(), "photo.jpg");
+    assert_eq!(
+        std::fs::read(pc.files_dir().join("photo.jpg")).unwrap(),
+        data
+    );
+
+    // more than announced is caught on the phone already
+    let mut up = s.send_file("x.bin", 2).await.unwrap();
+    assert!(up.write(b"abc").await.is_err());
+    up.cancel();
+
+    // cancel halfway
+    let mut up = s.send_file("half.bin", data.len() as u64).await.unwrap();
+    up.write(&data[..1_000_000]).await.unwrap();
+    up.cancel();
+    wait_for(|| pc.received() == ["photo.jpg"]).await;
+
+    // input still flows during and after
+    s.send(ClientMsg::MouseMove { dx: 1, dy: 1 }).unwrap();
+    wait_for(|| pc.input.log().iter().any(|l| l == "move 1 1")).await;
+}
+
+/// Cancel, then offer the next file at once: the PC may still be closing the cancelled one,
+/// and must wait for it instead of answering "busy" (this raced on a slow CI runner). Ten
+/// rounds back to back, each with no pause between the cancel and the next offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_core_cancel_then_send_again_at_once() {
+    let pc = Pc::start_files(8).await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &paired).await.unwrap();
+    wait_for(|| s.files().is_some()).await;
+
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let mut expected = Vec::new();
+    for round in 0..10 {
+        let mut up = s.send_file("big.bin", big.len() as u64).await.unwrap();
+        up.write(&big[..500_000]).await.unwrap();
+        up.cancel();
+        let name = format!("next-{round}.txt");
+        let body = format!("round {round}");
+        let mut up = s
+            .send_file(&name, body.len() as u64)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: refused right after a cancel: {e}"));
+        up.write(body.as_bytes()).await.unwrap();
+        assert_eq!(up.finish().await.unwrap(), name);
+        assert_eq!(
+            std::fs::read(pc.files_dir().join(&name)).unwrap(),
+            body.as_bytes()
+        );
+        expected.push(name);
+    }
+    assert_eq!(pc.received(), expected, "no cancelled file kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_core_reports_file_send_off() {
+    let pc = Pc::start_files_off().await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &paired).await.unwrap();
+    wait_for(|| s.files().is_some()).await;
+    assert_eq!(s.files().map(|f| f.0), Some(false));
+    let e = s.send_file("a.txt", 1).await.err().expect("refused");
+    assert_eq!(e.to_string(), "file sending is off on this PC");
+    assert!(!pc.files_dir().exists());
+}
+
+// ---------- PC to phone: `dishus send` (control socket) -> phone core ----------
+
+/// Runs the daemon's `dishus send` handler on an in-memory pipe; returns our end of it.
+fn dishus_send(pc: &Pc, path: &std::path::Path) -> tokio::io::DuplexStream {
+    let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+    let (state, path) = (pc.state.clone(), path.to_string_lossy().into_owned());
+    tokio::spawn(async move {
+        let _ = dishus_daemon::ipc::send_file(&state, path, &mut theirs).await;
+    });
+    ours
+}
+
+/// Reads `dishus send` replies up to the final one; returns (largest progress seen, final).
+async fn send_result(s: &mut tokio::io::DuplexStream) -> (u64, dishus_proto::ipc::IpcResponse) {
+    use dishus_proto::ipc::{IpcResponse, MAX_IPC_FRAME};
+    let mut most = 0;
+    loop {
+        let r: IpcResponse = timeout(Duration::from_secs(10), read_frame(s, MAX_IPC_FRAME))
+            .await
+            .expect("an answer")
+            .unwrap();
+        match r {
+            IpcResponse::Progress { sent, .. } => most = most.max(sent),
+            r => return (most, r),
+        }
+    }
+}
+
+fn test_file(dir: &tempfile::TempDir, name: &str, len: u32) -> (std::path::PathBuf, Vec<u8>) {
+    let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    let p = dir.path().join(name);
+    std::fs::write(&p, &data).unwrap();
+    (p, data)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pc_sends_a_file_to_the_phone() {
+    use dishus_proto::ipc::IpcResponse;
+    let pc = Pc::start().await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &paired).await.unwrap();
+    wait_for(|| pc.state.files_outbox().is_some()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = test_file(&dir, "report.pdf", 3_000_000);
+
+    let mut cli = dishus_send(&pc, &path);
+    let mut d = s.next_incoming_file().await.expect("an offer");
+    assert_eq!((d.name.as_str(), d.size), ("report.pdf", data.len() as u64));
+    d.accept().await.unwrap();
+    let mut got = Vec::new();
+    while let Some(c) = d.read().await.unwrap() {
+        got.extend_from_slice(&c);
+    }
+    assert_eq!(got, data, "byte for byte");
+    // the phone saved it under a new name (it already had one): the PC hears that name
+    d.saved("report (1).pdf").await.unwrap();
+    let (most, end) = send_result(&mut cli).await;
+    assert!(most <= data.len() as u64);
+    assert_eq!(
+        end,
+        IpcResponse::Ok("saved on Pixel as report (1).pdf".into())
+    );
+
+    // input still flows afterwards
+    s.send(ClientMsg::MouseMove { dx: 2, dy: 2 }).unwrap();
+    wait_for(|| pc.input.log().iter().any(|l| l == "move 2 2")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_declines_or_cancels_a_file_from_the_pc() {
+    use dishus_proto::files::FileRefusal;
+    use dishus_proto::ipc::IpcResponse;
+    let pc = Pc::start().await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &paired).await.unwrap();
+    wait_for(|| pc.state.files_outbox().is_some()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(&dir, "big.iso", 4_000_000);
+
+    let mut cli = dishus_send(&pc, &path);
+    let d = s.next_incoming_file().await.unwrap();
+    d.decline(FileRefusal::Declined).await.unwrap();
+    assert_eq!(
+        send_result(&mut cli).await.1,
+        IpcResponse::Error("declined on the phone".into())
+    );
+
+    let mut cli = dishus_send(&pc, &path);
+    let d = s.next_incoming_file().await.unwrap();
+    d.decline(FileRefusal::NoSpace).await.unwrap();
+    assert_eq!(
+        send_result(&mut cli).await.1,
+        IpcResponse::Error("not enough free space on the phone".into())
+    );
+
+    // accepted, then cancelled on the phone halfway
+    let mut cli = dishus_send(&pc, &path);
+    let mut d = s.next_incoming_file().await.unwrap();
+    d.accept().await.unwrap();
+    d.read().await.unwrap().expect("some data");
+    d.cancel();
+    assert_eq!(
+        send_result(&mut cli).await.1,
+        IpcResponse::Error("cancelled on the phone".into())
+    );
+
+    // the next file still goes through
+    let (small, data) = test_file(&dir, "small.txt", 10);
+    let mut cli = dishus_send(&pc, &small);
+    let mut d = s.next_incoming_file().await.unwrap();
+    d.accept().await.unwrap();
+    assert_eq!(d.read().await.unwrap().unwrap().to_vec(), data);
+    assert!(d.read().await.unwrap().is_none());
+    d.saved("small.txt").await.unwrap();
+    assert!(matches!(send_result(&mut cli).await.1, IpcResponse::Ok(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_on_dishus_send_cancels_on_the_phone() {
+    let pc = Pc::start().await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &paired).await.unwrap();
+    wait_for(|| pc.state.files_outbox().is_some()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(&dir, "movie.mkv", 8_000_000);
+
+    let cli = dishus_send(&pc, &path);
+    let mut d = s.next_incoming_file().await.unwrap();
+    d.accept().await.unwrap();
+    d.read().await.unwrap().expect("some data");
+    drop(cli); // `dishus send` killed
+    // a phone on a real link reads slower than localhost sends: let the PC notice first
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let err = timeout(Duration::from_secs(5), async {
+        loop {
+            match d.read().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the whole file arrived"),
+                Err(e) => break e,
+            }
+        }
+    })
+    .await
+    .expect("the phone hears about it");
+    assert_eq!(err.to_string(), "cancelled on the PC");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dishus_send_without_a_phone_or_a_file() {
+    use dishus_proto::ipc::IpcResponse;
+    let pc = Pc::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = test_file(&dir, "a.txt", 3);
+    let mut cli = dishus_send(&pc, &path);
+    match send_result(&mut cli).await.1 {
+        IpcResponse::Error(e) => assert!(e.starts_with("no phone connected"), "{e}"),
+        r => panic!("{r:?}"),
+    }
+    let mut cli = dishus_send(&pc, std::path::Path::new("relative.txt"));
+    assert_eq!(
+        send_result(&mut cli).await.1,
+        IpcResponse::Error("need an absolute path".into())
+    );
+    let mut cli = dishus_send(&pc, dir.path());
+    match send_result(&mut cli).await.1 {
+        IpcResponse::Error(e) => assert!(e.ends_with("is not a file"), "{e}"),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A test desk: 2560x1440, and a rotated 1080x1920 monitor on its right.
+fn desk(connected: u32, shared: usize) -> Geometry {
+    let rects = [
+        Rect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        },
+        Rect {
+            x: 2560,
+            y: 0,
+            w: 1080,
+            h: 1920,
+        },
+    ];
+    Geometry {
+        rects: rects[..shared].to_vec(),
+        connected: Some(connected),
+    }
+}
+
+/// Last absolute position the PC's pointer was sent to.
+fn last_moveto(input: &RecInput) -> Option<(u32, u32)> {
+    input.log().iter().rev().find_map(|l| {
+        let mut it = l.strip_prefix("moveto ")?.split(' ');
+        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_monitors_moves_the_pointer_without_reconnecting() {
+    let pc = Pc::start_geometry(
+        Duration::ZERO,
+        None,
+        false,
+        FilesConfig::default(),
+        dishus_proto::SSH_PORT,
+        desk(2, 2),
+    )
+    .await;
+    let ph = phone().await;
+    let paired = ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &pc.as_paired()).await.unwrap();
+    // monitor 0 (the default): the pointer starts in its middle, 1280 of 3640 wide
+    wait_for(|| last_moveto(&pc.input).is_some()).await;
+    let (x, _) = last_moveto(&pc.input).unwrap();
+    assert!((23_000..23_100).contains(&x), "{x}");
+    // pushing right stops at monitor 0's right edge (2559 of 3640)
+    for _ in 0..8 {
+        s.send(ClientMsg::MouseMove { dx: 4000, dy: 0 }).unwrap();
+    }
+    wait_for(|| last_moveto(&pc.input).is_some_and(|(x, _)| x > 40_000)).await;
+    assert!(last_moveto(&pc.input).unwrap().0 < 46_091);
+    // switch to monitor 1 on the same connection: the pointer jumps there and stays there
+    s.send(ClientMsg::SetStream(StreamParams {
+        monitor: 1,
+        ..StreamParams::default()
+    }))
+    .unwrap();
+    wait_for(|| last_moveto(&pc.input).is_some_and(|(x, _)| x > 50_000)).await;
+    for _ in 0..8 {
+        s.send(ClientMsg::MouseMove { dx: -4000, dy: 0 }).unwrap();
+    }
+    wait_for(|| last_moveto(&pc.input).is_some_and(|(x, _)| x < 50_000)).await;
+    assert!(last_moveto(&pc.input).unwrap().0 >= 46_091);
+    // the stream goes on with a keyframe after the switch
+    let mut key = false;
+    for _ in 0..20 {
+        let v = timeout(Duration::from_secs(5), s.next_video())
+            .await
+            .unwrap()
+            .unwrap();
+        key |= v.header.is_keyframe();
+    }
+    assert!(key);
+    assert!(!pc.input.log().iter().any(|l| l.starts_with("move ")));
+    assert_eq!(paired.name, "test-pc");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_monitors_shared_tells_the_phone_and_stays_relative() {
+    let pc = Pc::start_geometry(
+        Duration::ZERO,
+        None,
+        false,
+        FilesConfig::default(),
+        dishus_proto::SSH_PORT,
+        desk(2, 1),
+    )
+    .await;
+    let ph = phone().await;
+    ph.pair(&pc.pairing_link(), "Pixel").await.unwrap();
+    let s = connect(&ph, &pc.as_paired()).await.unwrap();
+    let notice = loop {
+        match timeout(Duration::from_secs(5), s.next_control())
+            .await
+            .unwrap()
+        {
+            Some(ServerMsg::Notice { message, .. }) => break message,
+            Some(_) => continue,
+            None => panic!("closed"),
+        }
+    };
+    assert!(notice.contains("1 of its 2 monitors"), "{notice}");
+    s.send(ClientMsg::MouseMove { dx: 4, dy: 2 }).unwrap();
+    wait_for(|| pc.input.log().iter().any(|l| l == "move 4 2")).await;
+    assert!(last_moveto(&pc.input).is_none());
 }

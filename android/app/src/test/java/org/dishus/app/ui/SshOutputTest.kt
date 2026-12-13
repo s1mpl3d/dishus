@@ -13,6 +13,20 @@ class SshOutputTest {
         assertTrue(friendlyError(com.jcraft.jsch.JSchException("x", java.net.UnknownHostException()), "pc", "22").startsWith("Can't find"))
     }
 
+    @Test fun oldServerIsExplained() {
+        val raw = "Algorithm negotiation fail: algorithmName=\"kex\" jschProposal=\"curve25519-sha256,ecdh-sha2-nistp256\" " +
+            "serverProposal=\"diffie-hellman-group1-sha1\""
+        val direct = friendlyError(com.jcraft.jsch.JSchException(raw), "192.168.1.1", "22")
+        assertTrue(direct, direct.startsWith("The SSH server at 192.168.1.1 is too old"))
+        assertTrue(direct, direct.contains("only offers: diffie-hellman-group1-sha1"))
+        assertTrue(direct, direct.contains("router"))
+        val tunnel = friendlyError(com.jcraft.jsch.JSchException(raw), "LS", "22", viaDishus = true)
+        assertTrue(tunnel, tunnel.contains("Update the SSH server on that PC"))
+        assertTrue(tunnel, !tunnel.contains("router"))
+        // No proposal in the message: still the same explanation, without the list.
+        assertTrue(friendlyError(com.jcraft.jsch.JSchException("Algorithm negotiation fail"), "h", "22").contains("too old"))
+    }
+
     @Test fun friendlyErrorsViaDishus() {
         val off = friendlyError(com.jcraft.jsch.JSchException("Session.connect: java.io.IOException: End of IO Stream Read"), "LS", "22", viaDishus = true)
         assertTrue(off, off.contains("SSH server is off"))

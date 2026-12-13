@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,7 +57,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.dishus.app.DishusApp
 import org.dishus.app.R
-import uniffi.dishus_core.SshTunnel
 
 // shortcut: host keys are accepted without checking (StrictHostKeyChecking=no); through DiShus the
 // tunnel already proves the PC's identity, but a typed address does not: pin keys before using
@@ -101,8 +102,9 @@ private class ChannelTransport(val session: Session, val onClose: () -> Unit) : 
     }
 }
 
+/** [onSplit] (null when there's no PC screen to go with it) opens the terminal under the PC's screen. */
 @Composable
-fun SshScreen(app: DishusApp, onExit: () -> Unit) {
+fun SshScreen(app: DishusApp, link: SshLink, onSplit: (() -> Unit)?, onExit: () -> Unit) {
     val prefs = app.prefs
     val pcs = remember { runCatching { app.core.pairedPcs() }.getOrDefault(emptyList()) }
     // A paired PC (through DiShus, no address needed) or "" for a typed address.
@@ -118,8 +120,6 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
     var pass by remember { mutableStateOf("") }
     var confirmExit by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
-    var term by remember { mutableStateOf<TerminalSession?>(null) }
-    var tunnel by remember { mutableStateOf<SshTunnel?>(null) }
     // A PC's saved login fills the form when it is picked.
     LaunchedEffect(pcId) {
         if (pcId.isEmpty()) { user = saved.second; pass = "" }
@@ -127,19 +127,17 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
     }
     val scope = rememberCoroutineScope()
 
-    fun close() {
-        term?.finishIfRunning(); term = null
-        runCatching { tunnel?.stop(); tunnel?.close() }; tunnel = null
-    }
-    DisposableEffect(Unit) { onDispose { close() } }
+    // The session outlives this screen (the split and the PC screen share it); only a half-open
+    // tunnel, from a connection that never got a shell, is cleaned up here.
+    DisposableEffect(Unit) { onDispose { if (!link.live) link.close() } }
     // A stray Back must not drop a live session: ask first. Without one, Back leaves.
-    BackHandler { if (term != null) confirmExit = true else onExit() }
+    BackHandler { if (link.live) confirmExit = true else onExit() }
     if (confirmExit) {
         AlertDialog(
             onDismissRequest = { confirmExit = false },
             title = { Text("Disconnect?") },
             text = { Text("This closes the SSH session.") },
-            confirmButton = { TextButton(onClick = { confirmExit = false; close() }) { Text("Disconnect") } },
+            confirmButton = { TextButton(onClick = { confirmExit = false; link.close() }) { Text("Disconnect") } },
             dismissButton = { TextButton(onClick = { confirmExit = false }) { Text("Cancel") } },
         )
     }
@@ -153,7 +151,7 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
                 // Through DiShus: the core gives a local port tunnelled to the PC's SSH server.
                 val (h, p) = if (via != null) {
                     val t = app.core.sshTunnel(via.id)
-                    withContext(Dispatchers.Main) { tunnel = t }
+                    withContext(Dispatchers.Main) { link.tunnel = t }
                     "127.0.0.1" to t.port().toInt()
                 } else host.trim() to (port.toIntOrNull() ?: 22)
                 val s = JSch().getSession(user, h, p)
@@ -165,13 +163,15 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
                 }
                 withContext(Dispatchers.Main) {
                     status = ""
+                    link.pcId = via?.id ?: ""
+                    link.label = "$user@${via?.name ?: host.trim()}" + if (via == null && port != "22") ":$port" else ""
                     // Logged in: the shell runs in Termux's emulator (colours, cursor, full-screen apps).
-                    term = TerminalSession(ChannelTransport(s) { }, 2000, NoopSessionClient)
+                    link.term = TerminalSession(ChannelTransport(s) { }, 2000, NoopSessionClient)
                 }
             }.onFailure { e ->
                 withContext(Dispatchers.Main) {
                     status = friendlyError(e, via?.name ?: host.trim(), port, viaDishus = via != null)
-                    runCatching { tunnel?.stop(); tunnel?.close() }; tunnel = null
+                    link.close()
                 }
             }
         }
@@ -189,10 +189,9 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
     )
     val mono = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
 
-    val t = term
+    val t = link.term
     if (t != null) {
-        val label = "$user@$target" + if (pc == null && port != "22") ":$port" else ""
-        TermuxTerminal(t, label, onClose = { close() })
+        TermuxTerminal(t, link.label, onClose = { link.close() }, onSplit = onSplit)
         return
     }
     run {
@@ -202,7 +201,7 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { close(); onExit() }) { Text("←", fontSize = 22.sp, color = MaterialTheme.colorScheme.onBackground) }
+                TextButton(onClick = { link.close(); onExit() }) { Text("←", fontSize = 22.sp, color = MaterialTheme.colorScheme.onBackground) }
                 Text("SSH", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
             }
             // Live preview of the command being built.
@@ -290,6 +289,12 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
 
 private val KeyboardBg = Color(0xFF0B0E11)
 
+// The terminal screen's colours, taken from the app's palette (it replaced the old Accent/Key* constants).
+private val Accent get() = Mono.accent
+private val KeyBg get() = Mono.key
+private val KeyBgPressed get() = Mono.keyPressed
+private val KeySticky get() = Mono.accent.copy(alpha = 0.35f)
+
 @Composable
 private fun PcChoice(name: String, hint: String, selected: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(12.dp)
@@ -313,6 +318,17 @@ internal fun friendlyError(e: Throwable, host: String, port: String, viaDishus: 
     val chain = generateSequence(e) { it.cause }.toList()
     return when {
         m.contains("Auth fail", true) || m.contains("Auth cancel", true) -> "Wrong username or password."
+        // The two sides share no algorithm: the server is far older than this app accepts (2000s
+        // OpenSSH, dropbear, a router's firmware) or is set to only allow something old.
+        m.contains("Algorithm negotiation fail", true) -> {
+            val offers = Regex("serverProposal=\"([^\"]*)\"").find(m)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+            val what = if (offers != null) "It only offers: $offers. " else ""
+            "The SSH server at $host is too old for this app. $what" + if (viaDishus)
+                "Update the SSH server on that PC."
+            else
+                "Is this really your PC? A router or another device often answers on port 22: " +
+                    "check the address, or pick the PC from the list to go through DiShus."
+        }
         viaDishus && m == "Lockdown" -> "$host is locked (dishus kill). Run `dishus unlock` on it."
         viaDishus && m == "Expired" -> "The pairing with $host expired. Run `dishus renew` on it or pair again."
         viaDishus && (m.contains("reaching the PC") || m.contains("could not reach")) ->
@@ -344,15 +360,51 @@ private val KEYCODES = mapOf(
     "←" to KeyEvent.KEYCODE_DPAD_LEFT, "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
 )
 
+/**
+ * The terminal with its title bar and extra keys. Alone it fills the screen; in the split ([split])
+ * it is the lower/right pane under the PC screen, which already deals with the insets, and the
+ * caller sizes it through [modifier].
+ */
 @Composable
-private fun TermuxTerminal(session: TerminalSession, label: String, onClose: () -> Unit) {
-    var running by remember { mutableStateOf(true) }
+internal fun TermuxTerminal(
+    session: TerminalSession, label: String, onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    split: Boolean = false,
+    onSplit: (() -> Unit)? = null, // terminal alone -> under the PC screen
+    onFull: (() -> Unit)? = null, // split -> terminal alone
+    onHide: (() -> Unit)? = null, // split -> PC screen alone
+) {
+    // The session may come back from a while on another screen: it can have ended meanwhile.
+    var running by remember { mutableStateOf(session.isRunning) }
     val haptic = LocalView.current
     var ctrl by remember { mutableStateOf(false) }
     var alt by remember { mutableStateOf(false) }
     var view by remember { mutableStateOf<TerminalView?>(null) }
+    // The system keyboard and the extra keys come and go together: closing the keyboard (its own
+    // button, Back) collapses the extra keys too, and a tap on the terminal brings both back.
+    var keys by remember { mutableStateOf(true) }
+    var imeSeen by remember { mutableStateOf(false) }
+    val imeUp = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    LaunchedEffect(imeUp) {
+        if (imeUp) imeSeen = true else if (imeSeen) { imeSeen = false; keys = false }
+    }
+    fun toggleKeys() {
+        val v = view ?: return
+        val imm = v.context.getSystemService(InputMethodManager::class.java)
+        if (keys) {
+            keys = false
+            imm.hideSoftInputFromWindow(v.windowToken, 0)
+        } else {
+            keys = true
+            v.requestFocus()
+            imm.showSoftInput(v, 0)
+        }
+    }
 
-    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().imePadding()) {
+    Column(
+        if (split) modifier.background(Color.Black)
+        else modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().imePadding(),
+    ) {
         Row(
             Modifier.fillMaxWidth().background(KeyboardBg).padding(start = 14.dp, end = 4.dp).height(36.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -361,9 +413,16 @@ private fun TermuxTerminal(session: TerminalSession, label: String, onClose: () 
             Text(
                 if (running) label else "$label · disconnected", color = Color(0xFFC9D1D9),
                 fontFamily = FontFamily.Monospace, fontSize = 13.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 10.dp).weight(1f),
             )
-            TextButton(onClick = onClose) { Text("✕", color = Color(0xFF8A949E)) }
+            HeaderAction("KEYS", keys) { toggleKeys() }
+            if (!split && onSplit != null) HeaderAction("SPLIT") { onSplit() }
+            if (split && onFull != null) HeaderAction("FULL") { onFull() }
+            if (split && onHide != null) HeaderAction("HIDE") { onHide() }
+            TextButton(onClick = onClose, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                Text("✕", color = Color(0xFF8A949E))
+            }
         }
         AndroidView(
             modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 4.dp),
@@ -388,19 +447,21 @@ private fun TermuxTerminal(session: TerminalSession, label: String, onClose: () 
                             setTextSize(textPx.toInt())
                             return 1f
                         }
-                        override fun onSingleTapUp(e: MotionEvent) { requestFocus(); imm.showSoftInput(this@apply, 0) }
+                        override fun onSingleTapUp(e: MotionEvent) { keys = true; requestFocus(); imm.showSoftInput(this@apply, 0) }
                         override fun readControlKey(): Boolean = ctrl.also { ctrl = false }
                         override fun readAltKey(): Boolean = alt.also { alt = false }
                     })
+                    // A session that moved here from another screen (the split <-> the terminal alone)
+                    // keeps its emulator: the new view just shows it, at its own size.
                     attachSession(session)
                     post { requestFocus(); imm.showSoftInput(this, 0) }
                 }
             },
         )
-        // Extra keys styled like the app's PC keyboard.
-        Column(Modifier.fillMaxWidth().background(KeyboardBg).padding(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        // Extra keys styled like the app's PC keyboard. A bit flatter in the split, where room is short.
+        if (keys) Column(Modifier.fillMaxWidth().background(KeyboardBg).padding(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             for (row in EXTRA_KEYS) {
-                Row(Modifier.fillMaxWidth().height(40.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth().height(if (split) 34.dp else 40.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     for (k in row) {
                         val on = (k == "CTRL" && ctrl) || (k == "ALT" && alt)
                         Box(
@@ -435,6 +496,17 @@ private fun TermuxTerminal(session: TerminalSession, label: String, onClose: () 
                 }
             }
         }
+    }
+}
+
+/** A small word on the terminal's title bar; lit when [on]. */
+@Composable
+private fun HeaderAction(text: String, on: Boolean = false, onClick: () -> Unit) {
+    Box(Modifier.fillMaxHeight().clickable(onClick = onClick).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+        Text(
+            text, color = if (on) Accent else Color(0xFF8A949E),
+            fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+        )
     }
 }
 
