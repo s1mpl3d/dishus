@@ -290,6 +290,12 @@ fun SshScreen(app: DishusApp, onExit: () -> Unit) {
 
 private val KeyboardBg = Color(0xFF0B0E11)
 
+// The terminal screen's colours, taken from the app's palette (it replaced the old Accent/Key* constants).
+private val Accent get() = Mono.accent
+private val KeyBg get() = Mono.key
+private val KeyBgPressed get() = Mono.keyPressed
+private val KeySticky get() = Mono.accent.copy(alpha = 0.35f)
+
 @Composable
 private fun PcChoice(name: String, hint: String, selected: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(12.dp)
